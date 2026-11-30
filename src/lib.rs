@@ -25,5 +25,5 @@ pub mod stdlib;
 pub mod stepcache;
 pub mod tshash;
 pub mod value;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
 pub mod wasm;
