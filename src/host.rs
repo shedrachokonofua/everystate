@@ -68,9 +68,9 @@ pub fn timestamp(ms: f64) -> String {
     format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", y, m, d, rem / 3600, (rem % 3600) / 60, rem % 60)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
 pub struct NativeHost;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
 impl Host for NativeHost {
     fn read_file(&self, path: &str) -> Result<Vec<u8>, String> {
         std::fs::read(path).map_err(|e| format!("{} ({})", path, e))
@@ -99,19 +99,27 @@ impl Host for NativeHost {
         std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))).collect()
     }
     fn exec(&self, command: &[String], env: Option<&[(String, String)]>) -> Result<(i32, String, String), String> {
-        if command.is_empty() {
-            return Err("empty command".into());
+        #[cfg(target_os = "wasi")]
+        {
+            let _ = (command, env);
+            return Err("process execution is not available in WASI".into());
         }
-        let mut c = std::process::Command::new(&command[0]);
-        c.args(&command[1..]);
-        if let Some(e) = env {
-            for (k, v) in e {
-                c.env(k, v);
+        #[cfg(not(target_os = "wasi"))]
+        {
+            if command.is_empty() {
+                return Err("empty command".into());
             }
-        }
-        match c.output() {
-            Ok(o) => Ok((o.status.code().unwrap_or(1), String::from_utf8_lossy(&o.stdout).into_owned(), String::from_utf8_lossy(&o.stderr).into_owned())),
-            Err(e) => Err(e.to_string()),
+            let mut c = std::process::Command::new(&command[0]);
+            c.args(&command[1..]);
+            if let Some(e) = env {
+                for (k, v) in e {
+                    c.env(k, v);
+                }
+            }
+            match c.output() {
+                Ok(o) => Ok((o.status.code().unwrap_or(1), String::from_utf8_lossy(&o.stdout).into_owned(), String::from_utf8_lossy(&o.stderr).into_owned())),
+                Err(e) => Err(e.to_string()),
+            }
         }
     }
     fn print(&self, s: &str) {
@@ -121,7 +129,10 @@ impl Host for NativeHost {
         let _ = l.write_all(s.as_bytes());
     }
     fn cwd(&self) -> String {
-        std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "/".into())
+        #[cfg(target_os = "wasi")]
+        return std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| ".".into());
+        #[cfg(not(target_os = "wasi"))]
+        return std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "/".into());
     }
     fn now_ms(&self) -> f64 {
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0)

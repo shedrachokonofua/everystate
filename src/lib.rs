@@ -28,5 +28,5 @@ pub mod stepcache;
 pub mod store;
 pub mod tshash;
 pub mod value;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
 pub mod wasm;

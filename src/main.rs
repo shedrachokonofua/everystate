@@ -3,6 +3,7 @@
 use everystate::host::NativeHost;
 use std::rc::Rc;
 
+#[cfg(not(target_arch = "wasm32"))]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
@@ -20,19 +21,32 @@ fn main() {
         let _ = std::io::stdout().write_all(everystate::pprint::ppr_width(&input, width).as_bytes());
         return;
     }
-    // Evaluating deeply recursive TLA+ definitions needs far more stack than the main thread has.
-    const STACK: usize = 1 << 30;
-    let child = std::thread::Builder::new()
-        .stack_size(STACK)
-        .spawn(move || {
-            everystate::eval::set_stack_limit(STACK - (64 << 20));
-            let host = Rc::new(NativeHost);
-            let code = if java { everystate::cli::run_java_shim(&argv, host) } else { everystate::cli::run_cli(&argv, host, &[]) };
-            use std::io::Write;
-            let _ = std::io::stdout().flush();
-            // skip destructors: the state store is torn down by the OS
-            std::process::exit(code);
-        })
-        .expect("failed to start the worker thread");
-    let _ = child.join();
+    #[cfg(target_os = "wasi")]
+    {
+        // WASI P2 is single-threaded; the shadow stack is 8 MiB (see .cargo/config.toml).
+        everystate::eval::set_stack_limit(7 << 20);
+        let host = Rc::new(NativeHost);
+        let code = if java { everystate::cli::run_java_shim(&argv, host) } else { everystate::cli::run_cli(&argv, host, &[]) };
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+        std::process::exit(code);
+    }
+    #[cfg(not(target_os = "wasi"))]
+    {
+        // Evaluating deeply recursive TLA+ definitions needs far more stack than the main thread has.
+        const STACK: usize = 1 << 30;
+        let child = std::thread::Builder::new()
+            .stack_size(STACK)
+            .spawn(move || {
+                everystate::eval::set_stack_limit(STACK - (64 << 20));
+                let host = Rc::new(NativeHost);
+                let code = if java { everystate::cli::run_java_shim(&argv, host) } else { everystate::cli::run_cli(&argv, host, &[]) };
+                use std::io::Write;
+                let _ = std::io::stdout().flush();
+                // skip destructors: the state store is torn down by the OS
+                std::process::exit(code);
+            })
+            .expect("failed to start the worker thread");
+        let _ = child.join();
+    }
 }
