@@ -1382,6 +1382,9 @@ impl Evaluator {
     fn elems_at<'a>(&self, s: &'a SetV, n: N) -> R<&'a [Value]> {
         self.at_node(s.elems(), n)
     }
+    fn for_each_elem_at(&self, s: &SetV, n: N, f: &mut dyn FnMut(Value) -> R<bool>) -> R<bool> {
+        self.at_node(s.for_each_elem(f), n)
+    }
 
     /// Iterate over all bindings of a list of bounds; f returns true to stop. Returns true if stopped.
     pub fn for_bindings(&self, bounds: &'static [Bound], ctx: &C, f: &mut dyn FnMut(&C) -> R<bool>) -> R<bool> {
@@ -1392,80 +1395,49 @@ impl Evaluator {
                 None => return eval_err("TLC cannot handle unbounded quantification.".into()),
             };
             let s = self.eval_set(set, ctx)?;
-            if let (SetK::Interval(lo, hi), Some(names)) = (&s.k, &b.names) {
-                if names.len() == 1 {
-                    // an integer interval is walked without materializing its elements
-                    let nm = names[0];
-                    for i in *lo..=*hi {
-                        if f(&cons(nm, Value::Int(i), ctx))? {
-                            return Ok(true);
-                        }
-                    }
-                    return Ok(false);
-                }
-            }
-            let es = self.elems_at(&s, set)?;
             if let Some(t) = &b.tuple {
-                for x in es {
-                    if f(&self.bind_tuple(t, x, ctx)?)? {
-                        return Ok(true);
-                    }
-                }
-                return Ok(false);
+                return self.for_each_elem_at(&s, set, &mut |x| f(&self.bind_tuple(t, &x, ctx)?));
             }
             let names = b.names.as_ref().unwrap();
             if names.len() == 1 {
                 let nm = names[0];
-                for x in es {
-                    if f(&cons(nm, x.clone(), ctx))? {
-                        return Ok(true);
-                    }
-                }
-                return Ok(false);
+                return self.for_each_elem_at(&s, set, &mut |x| f(&cons(nm, x, ctx)));
             }
         }
-        let mut sets: Vec<Rc<SetV>> = Vec::with_capacity(bounds.len());
+        struct Flat {
+            name: Option<Name>,
+            tuple: Option<&'static [Name]>,
+            set: Rc<SetV>,
+            node: N,
+        }
+        let mut flat: Vec<Flat> = vec![];
         for b in bounds {
             let set = match &b.set {
                 Some(s) => s,
                 None => return eval_err("TLC cannot handle unbounded quantification.".into()),
             };
             let s = self.eval_set(set, ctx)?;
-            self.elems_at(&s, set)?;
-            sets.push(s);
-        }
-        // TLC varies the FIRST bound variable fastest, so the last one is the outermost loop.
-        struct Flat<'a> {
-            name: Option<Name>,
-            tuple: Option<&'static [Name]>,
-            es: &'a [Value],
-        }
-        let mut flat: Vec<Flat> = vec![];
-        for (i, b) in bounds.iter().enumerate() {
-            let es = sets[i].elems()?;
             if let Some(t) = &b.tuple {
-                flat.push(Flat { name: None, tuple: Some(t), es });
+                flat.push(Flat { name: None, tuple: Some(t), set: s, node: set });
             } else {
                 for nm in b.names.as_ref().unwrap() {
-                    flat.push(Flat { name: Some(*nm), tuple: None, es });
+                    flat.push(Flat { name: Some(*nm), tuple: None, set: s.clone(), node: set });
                 }
             }
         }
+        // TLC varies the FIRST bound variable fastest, so the last one is the outermost loop.
         fn rec(ev: &Evaluator, flat: &[Flat], i: isize, c: &C, f: &mut dyn FnMut(&C) -> R<bool>) -> R<bool> {
             if i < 0 {
                 return f(c);
             }
             let b = &flat[i as usize];
-            for v in b.es {
+            ev.for_each_elem_at(&b.set, b.node, &mut |v| {
                 let c2 = match b.tuple {
-                    Some(t) => ev.bind_tuple(t, v, c)?,
-                    None => cons(b.name.unwrap(), v.clone(), c),
+                    Some(t) => ev.bind_tuple(t, &v, c)?,
+                    None => cons(b.name.unwrap(), v, c),
                 };
-                if rec(ev, flat, i - 1, &c2, f)? {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
+                rec(ev, flat, i - 1, &c2, f)
+            })
         }
         rec(self, &flat, flat.len() as isize - 1, ctx, f)
     }
@@ -1712,21 +1684,26 @@ impl Evaluator {
                     None => return self.fail("TLC attempted to evaluate an unbounded CHOOSE.\nMake sure that the expression is of form CHOOSE x \\in S: P(x).".into(), n),
                 };
                 let s = self.eval_set(set, ctx)?;
-                let es = self.elems_at(&s, set)?;
                 // CHOOSE x \in S : TRUE, the usual way to pick an element: no binding needed
-                if matches!(body.e, E::Bool(true)) && bound.tuple.is_none() {
-                    if let Some(x) = es.first() {
-                        return Ok(x.clone());
+                let fast_true = matches!(body.e, E::Bool(true)) && bound.tuple.is_none();
+                let mut chosen: Option<Value> = None;
+                self.for_each_elem_at(&s, set, &mut |x| {
+                    if fast_true {
+                        chosen = Some(x);
+                        return Ok(true);
                     }
-                }
-                for x in es {
                     let c = match &bound.tuple {
-                        Some(t) => self.bind_tuple(t, x, ctx)?,
+                        Some(t) => self.bind_tuple(t, &x, ctx)?,
                         None => cons(bound.names.as_ref().unwrap()[0], x.clone(), ctx),
                     };
                     if self.eval_bool(body, &c)? {
-                        return Ok(x.clone());
+                        chosen = Some(x);
+                        return Ok(true);
                     }
+                    Ok(false)
+                })?;
+                if let Some(x) = chosen {
+                    return Ok(x);
                 }
                 self.fail("Attempted to compute the value of an expression of form\nCHOOSE x \\in S: P, but no element of S satisfied P.".into(), n)
             }
@@ -2827,19 +2804,15 @@ impl Evaluator {
                         let tgt = tgt as usize;
                         if arr.is_undef(tgt) {
                             let s = self.eval_set(&a[1], ctx)?;
-                            let es = s.elems()?;
                             self.n_assigned.set(self.n_assigned.get() + 1);
-                            let mut r = Ok(());
-                            for x in es {
-                                arr.set(tgt, self.settle(x.clone())?);
-                                r = k();
-                                if r.is_err() {
-                                    break;
-                                }
-                            }
+                            let r = s.for_each_elem(&mut |x| {
+                                arr.set(tgt, self.settle(x)?);
+                                k()?;
+                                Ok(false)
+                            });
                             arr.set(tgt, Value::Undef);
                             self.n_assigned.set(self.n_assigned.get() - 1);
-                            return r;
+                            return r.map(|_| ());
                         }
                     }
                 }
