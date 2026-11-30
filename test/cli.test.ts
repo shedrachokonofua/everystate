@@ -39,3 +39,19 @@ test('a step has the same name in the trace and in the dot graph', async () => {
   }
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+test('materializing oversized RecSet or Cross fails with an error instead of hanging until OOM', async () => {
+  const fs = await import('node:fs'), os = await import('node:os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'everystate-set-guard-'));
+  for (const [name, expr] of [
+    ['BigRec', 'UNION {[a: 1..1000, b: 1..1000, c: 1..1000]} = {}'],
+    ['BigCross', 'UNION {(1..1000) \\X (1..1000) \\X (1..1000)} = {}'],
+  ]) {
+    fs.writeFileSync(path.join(dir, `${name}.tla`), `---- MODULE ${name} ----\nEXTENDS Naturals\nASSUME ${expr}\n====\n`);
+    fs.writeFileSync(path.join(dir, `${name}.cfg`), '');
+    const r = spawnSync(bin, [`${name}.tla`], { cwd: dir, encoding: 'utf8', timeout: 5000 });
+    assert.notEqual(r.status, 0);
+    assert.match(r.stdout, /too large/);
+  }
+  fs.rmSync(dir, { recursive: true, force: true });
+});
