@@ -819,46 +819,17 @@ impl<'a> Checker<'a> {
     }
 
     pub fn missing(&self, s: &StateData) -> Vec<String> {
-        let mut v: Vec<String> = self.model.vars.iter().enumerate().filter(|(j, _)| s.is_undef(*j)).map(|(_, d)| d.name.to_string()).collect();
-        v.sort();
-        v
+        missing_vars(self.model, s)
     }
 
     /// All states satisfying the initial predicate, in enumeration order (duplicates included).
     pub fn enumerate_init(&self) -> R<Vec<StateRef>> {
-        let ev = self.ev;
-        let nv = self.nvars;
         let mut found: Vec<StateRef> = vec![];
-        let buf = StateData::blank(nv);
-        ev.set_state(&buf, None);
-        ev.init_mode.set(true);
-        ev.prime_depth.set(0);
-        ev.n_assigned.set(0);
-        fn go(ck: &Checker, preds: &[Pred], i: usize, buf: &StateRef, found: &mut Vec<StateRef>) -> R<()> {
-            if i == preds.len() {
-                for k in 0..ck.nvars {
-                    if buf.is_undef(k) {
-                        let missing = ck.missing(buf);
-                        let many = missing.len() > 1;
-                        return Err(Box::new(Fail::Check {
-                            status: "init-error",
-                            message: format!(
-                                "current state is not a legal state\nWhile working on the initial state:\nThe variable{} {} {} not assigned a value by the initial predicate.",
-                                if many { "s" } else { "" },
-                                missing.join(", "),
-                                if many { "are" } else { "is" }
-                            ),
-                        }));
-                    }
-                }
-                found.push(StateData::new(buf.snapshot(ck.nvars)));
-                return Ok(());
-            }
-            ck.ev.enumerate(preds[i].e, &preds[i].ctx, &mut || go(ck, preds, i + 1, buf, found))
-        }
-        let r = go(self, &self.model.inits, 0, &buf, &mut found);
-        ev.init_mode.set(false);
-        r.map(|_| found)
+        enumerate_init_each(self.ev, self.model, &mut |s, _| {
+            found.push(s);
+            Ok(())
+        })?;
+        Ok(found)
     }
 
     /// As `enumerate_init`, with a failure already turned into a result; no initial predicate gives no states.
@@ -876,109 +847,156 @@ impl<'a> Checker<'a> {
         })
     }
 
+    /// Check constraints, deduplicate, and evaluate invariants/implied-inits on one initial state.
+    fn check_init_state(&mut self, s: StateRef) -> Option<CheckResult> {
+        let m = self.model;
+        self.generated += 1;
+        self.init_generated += 1;
+        let mut unseen = true;
+        let mut id: i64 = -1;
+        let step: R<()> = (|| {
+            let mut in_model = true;
+            for c in &m.constraints {
+                if !self.eval_pred(c, &s, None)? {
+                    in_model = false;
+                    break;
+                }
+            }
+            if in_model {
+                let fp = self.fingerprint(&s)?;
+                let nid = self.states.len();
+                id = nid as i64;
+                unseen = self.fps.put(fp, nid as u32).is_none();
+                if unseen {
+                    self.states.push(s.clone());
+                    self.parent.push(NO_PARENT);
+                    self.level.push(1);
+                    self.act.push(-1);
+                    self.inits.push(nid as u32);
+                    if self.opts.record_graph {
+                        self.succ.push(vec![]);
+                        self.succ_act.push(vec![]);
+                        if let Some(ss) = &mut self.succ_state {
+                            ss.push(vec![]);
+                        }
+                    }
+                    self.depth = self.depth.max(1);
+                    self.init_distinct += 1;
+                }
+            }
+            Ok(())
+        })();
+        self.sync_stats();
+        let one = |id: i64| Some(vec![TraceStep { state: s.clone(), action: None, id }]);
+        if let Err(e) = step {
+            return Some(self.error(self.describe_err(&e, true), one(-1)));
+        }
+        if unseen {
+            for inv in &m.invariants {
+                match self.eval_pred(inv, &s, None) {
+                    Err(e) => {
+                        let mut r = self.error(format!("Evaluating invariant {} failed.\n{}", inv.name, self.describe_err(&e, true)), one(-1));
+                        r.code = Some(2111);
+                        return Some(r);
+                    }
+                    Ok(false) => {
+                        let mut r = self.result("invariant-init");
+                        r.name = Some(inv.name.clone());
+                        r.trace = one(id);
+                        r.print_summary = false;
+                        return Some(r);
+                    }
+                    Ok(true) => {}
+                }
+            }
+            for p in &m.implied_inits {
+                match self.eval_pred(p, &s, None) {
+                    Err(e) => {
+                        return Some(self.error(format!("Evaluating property {} failed.\n{}", p.name, self.describe_err(&e, true)), one(-1)));
+                    }
+                    Ok(false) => {
+                        let mut r = self.result("implied-init");
+                        r.name = Some(p.name.clone());
+                        r.trace = one(id);
+                        r.print_summary = false;
+                        return Some(r);
+                    }
+                    Ok(true) => {}
+                }
+            }
+        }
+        None
+    }
+
     // Enumerate initial states.
     fn compute_init(&mut self, #[allow(unused_variables)] events: &mut dyn Events) -> Option<CheckResult> {
         let m = self.model;
         if m.inits.is_empty() {
             return None;
         }
-        let found = match self.enumerate_init() {
-            Ok(f) => f,
-            Err(e) => {
-                return Some(match *e {
-                    Fail::Check { status, message } => {
-                        let mut r = self.result(status);
-                        r.message = Some(message);
-                        r
-                    }
-                    ref other => self.error(self.describe_err(other, true), None),
-                })
-            }
-        };
         self.set_level(1);
-        // the workers may take the initial states up to one the sequential code has to look at
         #[cfg(not(target_arch = "wasm32"))]
-        let found = {
+        if self.opts.par.is_some() {
+            let found = match self.enumerate_init() {
+                Ok(f) => f,
+                Err(e) => {
+                    return Some(match *e {
+                        Fail::Check { status, message } => {
+                            let mut r = self.result(status);
+                            r.message = Some(message);
+                            r
+                        }
+                        ref other => self.error(self.describe_err(other, true), None),
+                    })
+                }
+            };
+            // the workers may take the initial states up to one the sequential code has to look at
             let done = crate::par::init(self, &found, events);
             self.sync_stats();
-            found.into_iter().skip(done)
-        };
-        for s in found {
-            self.generated += 1;
-            self.init_generated += 1;
-            let mut unseen = true;
-            let mut id: i64 = -1;
-            let step: R<()> = (|| {
-                let mut in_model = true;
-                for c in &m.constraints {
-                    if !self.eval_pred(c, &s, None)? {
-                        in_model = false;
-                        break;
-                    }
-                }
-                if in_model {
-                    let fp = self.fingerprint(&s)?;
-                    let nid = self.states.len();
-                    id = nid as i64;
-                    unseen = self.fps.put(fp, nid as u32).is_none();
-                    if unseen {
-                        self.states.push(s.clone());
-                        self.parent.push(NO_PARENT);
-                        self.level.push(1);
-                        self.act.push(-1);
-                        self.inits.push(nid as u32);
-                        if self.opts.record_graph {
-                            self.succ.push(vec![]);
-                            self.succ_act.push(vec![]);
-                            if let Some(ss) = &mut self.succ_state {
-                                ss.push(vec![]);
-                            }
-                        }
-                        self.depth = self.depth.max(1);
-                        self.init_distinct += 1;
-                    }
-                }
-                Ok(())
-            })();
-            self.sync_stats();
-            let one = |id: i64| Some(vec![TraceStep { state: s.clone(), action: None, id }]);
-            if let Err(e) = step {
-                return Some(self.error(self.describe_err(&e, true), one(-1)));
-            }
-            if unseen {
-                for inv in &m.invariants {
-                    match self.eval_pred(inv, &s, None) {
-                        Err(e) => {
-                            let mut r = self.error(format!("Evaluating invariant {} failed.\n{}", inv.name, self.describe_err(&e, true)), one(-1));
-                            r.code = Some(2111);
-                            return Some(r);
-                        }
-                        Ok(false) => {
-                            let mut r = self.result("invariant-init");
-                            r.name = Some(inv.name.clone());
-                            r.trace = one(id);
-                            r.print_summary = false;
-                            return Some(r);
-                        }
-                        Ok(true) => {}
-                    }
-                }
-                for p in &m.implied_inits {
-                    match self.eval_pred(p, &s, None) {
-                        Err(e) => {
-                            return Some(self.error(format!("Evaluating property {} failed.\n{}", p.name, self.describe_err(&e, true)), one(-1)));
-                        }
-                        Ok(false) => {
-                            let mut r = self.result("implied-init");
-                            r.name = Some(p.name.clone());
-                            r.trace = one(id);
-                            r.print_summary = false;
-                            return Some(r);
-                        }
-                        Ok(true) => {}
-                    }
+            for s in found.into_iter().skip(done) {
+                if let Some(r) = self.check_init_state(s) {
+                    return Some(r);
                 }
             }
+            return None;
+        }
+        // Single-threaded: stream each initial state directly into constraint/invariant checks so a
+        // large initial-state set (e.g. INIT TypeOK) stops on the first violation without buffering
+        // every initial state in memory first.
+        let ev = self.ev;
+        let mut stop: Option<CheckResult> = None;
+        let res = enumerate_init_each(ev, m, &mut |s, buf| {
+            let saved_assigned = ev.n_assigned.get();
+            let saved_depth = ev.call_depth.get();
+            let saved_st = ev.st_touch.get();
+            let saved_pr = ev.pr_touch.get();
+            let out = self.check_init_state(s);
+            ev.set_state(buf, None);
+            ev.init_mode.set(true);
+            ev.prime_depth.set(0);
+            ev.n_assigned.set(saved_assigned);
+            ev.call_depth.set(saved_depth);
+            ev.st_touch.set(saved_st);
+            ev.pr_touch.set(saved_pr);
+            if let Some(r) = out {
+                stop = Some(r);
+                // Fail::Check is never caught inside Evaluator::enumerate, so it unwinds cleanly.
+                return Err(Box::new(Fail::Check { status: "", message: String::new() }));
+            }
+            Ok(())
+        });
+        if stop.is_some() {
+            return stop;
+        }
+        if let Err(e) = res {
+            return Some(match *e {
+                Fail::Check { status, message } => {
+                    let mut r = self.result(status);
+                    r.message = Some(message);
+                    r
+                }
+                ref other => self.error(self.describe_err(other, true), None),
+            });
         }
         None
     }
@@ -1332,4 +1350,45 @@ impl<'a> Checker<'a> {
         self.sync_stats();
         self.result("ok")
     }
+}
+
+fn missing_vars(model: &Model, s: &StateData) -> Vec<String> {
+    let mut v: Vec<String> = model.vars.iter().enumerate().filter(|(j, _)| s.is_undef(*j)).map(|(_, d)| d.name.to_string()).collect();
+    v.sort();
+    v
+}
+
+/// Enumerate every state satisfying `model.inits`, calling `on_state(snapshot, buf)` for each.
+fn enumerate_init_each(ev: &Evaluator, model: &Model, on_state: &mut dyn FnMut(StateRef, &StateRef) -> R<()>) -> R<()> {
+    let nv = model.vars.len();
+    let buf = StateData::blank(nv);
+    ev.set_state(&buf, None);
+    ev.init_mode.set(true);
+    ev.prime_depth.set(0);
+    ev.n_assigned.set(0);
+    fn go(ev: &Evaluator, model: &Model, preds: &[Pred], i: usize, buf: &StateRef, on_state: &mut dyn FnMut(StateRef, &StateRef) -> R<()>) -> R<()> {
+        if i == preds.len() {
+            let nv = model.vars.len();
+            for k in 0..nv {
+                if buf.is_undef(k) {
+                    let missing = missing_vars(model, buf);
+                    let many = missing.len() > 1;
+                    return Err(Box::new(Fail::Check {
+                        status: "init-error",
+                        message: format!(
+                            "current state is not a legal state\nWhile working on the initial state:\nThe variable{} {} {} not assigned a value by the initial predicate.",
+                            if many { "s" } else { "" },
+                            missing.join(", "),
+                            if many { "are" } else { "is" }
+                        ),
+                    }));
+                }
+            }
+            return on_state(StateData::new(buf.snapshot(nv)), buf);
+        }
+        ev.enumerate(preds[i].e, &preds[i].ctx, &mut || go(ev, model, preds, i + 1, buf, on_state))
+    }
+    let r = go(ev, model, &model.inits, 0, &buf, on_state);
+    ev.init_mode.set(false);
+    r
 }

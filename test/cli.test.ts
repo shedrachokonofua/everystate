@@ -39,3 +39,18 @@ test('a step has the same name in the trace and in the dot graph', async () => {
   }
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+test('single-worker initial-state invariant check streams without materializing all initial states', async () => {
+  const fs = await import('node:fs'), os = await import('node:os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'everystate-stream-init-'));
+  // 10^12 initial states: eager enumeration would OOM/hang, streaming refutes on state #2.
+  fs.writeFileSync(path.join(dir, 'BigInit.tla'), '---- MODULE BigInit ----\nEXTENDS Integers\nVARIABLES x, y\nInit == x \\in 0..1000000 /\\ y \\in 0..1000000\nNext == UNCHANGED <<x, y>>\nInv == x + y = 0\n====\n');
+  fs.writeFileSync(path.join(dir, 'BigInit.cfg'), 'INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n');
+  const r = spawnSync(bin, ['-json', '-workers', '1', 'BigInit.tla'], { cwd: dir, encoding: 'utf8', timeout: 5000 });
+  assert.equal(r.status, 12);
+  const out = JSON.parse(r.stdout);
+  assert.equal(out.status, 'invariant-init');
+  assert.equal(out.name, 'Inv');
+  assert.equal(out.generated, 2);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
