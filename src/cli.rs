@@ -40,17 +40,30 @@ pub fn path_resolve(cwd: &str, p: &str) -> String {
         Some(d) => (d.to_string(), &full[2..]),
         None => (String::new(), &full[..]),
     };
+    let abs = !prefix.is_empty() || rest.starts_with('/');
     let mut parts: Vec<&str> = vec![];
     for seg in rest.split('/') {
         match seg {
             "" | "." => {}
             ".." => {
-                parts.pop();
+                if abs {
+                    parts.pop();
+                } else if parts.last().is_some_and(|p| *p != "..") {
+                    parts.pop();
+                } else {
+                    parts.push("..");
+                }
             }
             s => parts.push(s),
         }
     }
-    format!("{}/{}", prefix, parts.join("/"))
+    if abs {
+        format!("{}/{}", prefix, parts.join("/"))
+    } else if parts.is_empty() {
+        ".".to_string()
+    } else {
+        parts.join("/")
+    }
 }
 fn last_sep(p: &str) -> Option<usize> {
     if cfg!(windows) { p.rfind(|c| c == '/' || c == '\\') } else { p.rfind('/') }
@@ -1162,5 +1175,23 @@ pub fn run_java_shim(argv: &[String], host: HostRef) -> i32 {
             host.print(&format!("everystate java shim: unsupported main class {}\n", main.unwrap_or("(none)")));
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_resolve_preserves_relative_and_absolute_paths() {
+        assert_eq!(path_resolve("/work", "sub/MC.tla"), "/work/sub/MC.tla");
+        assert_eq!(path_resolve("/work/sub", "../MC.tla"), "/work/MC.tla");
+        assert_eq!(path_resolve(".", "MC.tla"), "MC.tla");
+        assert_eq!(path_resolve(".", "sub/MC.tla"), "sub/MC.tla");
+        assert_eq!(path_resolve(".", "sub/../MC.tla"), "MC.tla");
+        assert_eq!(path_resolve(".", "../MC.tla"), "../MC.tla");
+        assert_eq!(path_resolve(".", "."), ".");
+        assert_eq!(path_resolve(".", "/work/MC.tla"), "/work/MC.tla");
+        assert_eq!(dirname(&path_resolve(".", "MC.tla")), ".");
     }
 }
