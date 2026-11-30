@@ -39,3 +39,18 @@ test('a step has the same name in the trace and in the dot graph', async () => {
   }
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+test('java shim tla2sany.SANY prints parse and semantic errors instead of swallowing them', async () => {
+  const fs = await import('node:fs'), os = await import('node:os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'everystate-sany-'));
+  fs.writeFileSync(path.join(dir, 'Ok.tla'), '---- MODULE Ok ----\nVARIABLE x\nInit == x = 0\n====\n');
+  fs.writeFileSync(path.join(dir, 'Bad.tla'), '---- MODULE Bad ----\nthis is not tla\n====\n');
+  const ok = spawnSync(bin, ['java', '-cp', 'tla2tools.jar', 'tla2sany.SANY', 'Ok.tla'], { cwd: dir, encoding: 'utf8' });
+  assert.equal(ok.status, 0);
+  assert.equal(ok.stdout, '');
+  const bad = spawnSync(bin, ['java', '-cp', 'tla2tools.jar', 'tla2sany.SANY', 'Bad.tla'], { cwd: dir, encoding: 'utf8' });
+  assert.equal(bad.status, 1);
+  assert.match(bad.stdout, /line 2/);
+  assert.match(bad.stdout, /\*\*\* Errors: 1/);
+  fs.rmSync(dir, { recursive: true, force: true });
+});

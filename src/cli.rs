@@ -1067,7 +1067,7 @@ pub fn run_xml_exporter(argv: &[String], host: HostRef, library_paths: &[String]
     let spec = match spec {
         Some(s) => s,
         None => {
-            out("Usage: XMLExporter [-o] [-I dir] SPEC\n");
+            host.print(if quiet { "Usage: SANY [-I dir] SPEC\n" } else { "Usage: XMLExporter [-o] [-I dir] SPEC\n" });
             return 1;
         }
     };
@@ -1126,7 +1126,7 @@ pub fn run_xml_exporter(argv: &[String], host: HostRef, library_paths: &[String]
                 Fail::Tla(t) => t.msg.clone(),
                 _ => "error".to_string(),
             };
-            out(&format!("{}\n*** Errors: 1\n", msg));
+            host.print(&format!("{}\n*** Errors: 1\n", msg));
             1
         }
     }
