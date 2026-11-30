@@ -440,10 +440,17 @@ impl SetV {
                 for s in sets {
                     es.push(s.elems()?);
                 }
-                let mut out = Vec::new();
                 if es.iter().any(|e| e.is_empty()) {
-                    return Ok(out);
+                    return Ok(Vec::new());
                 }
+                let mut total: f64 = 1.0;
+                for e in &es {
+                    total *= e.len() as f64;
+                    if total > 5e7 {
+                        return eval_err(format!("Attempted to enumerate a set of records with {} elements; this is too large.", total));
+                    }
+                }
+                let mut out = Vec::with_capacity(total as usize);
                 let n = es.len();
                 let mut idx = vec![0usize; n];
                 loop {
@@ -469,10 +476,17 @@ impl SetV {
                 for s in sets {
                     es.push(s.elems()?);
                 }
-                let mut out = Vec::new();
                 if es.iter().any(|e| e.is_empty()) {
-                    return Ok(out);
+                    return Ok(Vec::new());
                 }
+                let mut total: f64 = 1.0;
+                for e in &es {
+                    total *= e.len() as f64;
+                    if total > 5e7 {
+                        return eval_err(format!("Attempted to enumerate a Cartesian product with {} elements; this is too large.", total));
+                    }
+                }
+                let mut out = Vec::with_capacity(total as usize);
                 let n = es.len();
                 let mut idx = vec![0usize; n];
                 loop {
