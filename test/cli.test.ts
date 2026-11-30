@@ -39,3 +39,49 @@ test('a step has the same name in the trace and in the dot graph', async () => {
   }
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+test('-json includes action parameter bindings on parameterized trace steps', async () => {
+  const fs = await import('node:fs'), os = await import('node:os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'everystate-json-params-'));
+  fs.writeFileSync(path.join(dir, 'Params.tla'), '---- MODULE Params ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nBump(who, by) == x' + "' = x + by\nStep == Bump(\"acme\", 2)\nNext == Step\nSmall == x < 2\n====\n");
+  fs.writeFileSync(path.join(dir, 'Params.cfg'), 'INIT Init\nNEXT Next\nINVARIANT Small\nCHECK_DEADLOCK FALSE\n');
+  const r = spawnSync(bin, ['-json', 'Params.tla'], { cwd: dir, encoding: 'utf8' });
+  assert.equal(r.status, 12);
+  const out = JSON.parse(r.stdout);
+  assert.equal(out.status, 'invariant');
+  assert.equal(out.trace[0].params, undefined);
+  assert.equal(out.trace[1].action, 'Bump');
+  assert.deepEqual(out.trace[1].params, { who: '"acme"', by: '2' });
+  // Parameterless actions keep their existing shape (no empty params object).
+  const plain = JSON.parse(run('-json').stdout);
+  assert.equal(plain.trace[1].action, 'Next');
+  assert.equal('params' in plain.trace[1], false);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('-json setup-error includes module, line and col for parse and semantic errors', async () => {
+  const fs = await import('node:fs'), os = await import('node:os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'everystate-json-loc-'));
+  fs.writeFileSync(path.join(dir, 'ParseErr.tla'), '---- MODULE ParseErr ----\nthis is not tla\n====\n');
+  fs.writeFileSync(path.join(dir, 'ParseErr.cfg'), 'INIT Init\nNEXT Next\n');
+  const p = spawnSync(bin, ['-json', 'ParseErr.tla'], { cwd: dir, encoding: 'utf8' });
+  assert.equal(p.status, 150);
+  const pj = JSON.parse(p.stdout);
+  assert.equal(pj.status, 'setup-error');
+  assert.equal(pj.kind, 'parse');
+  assert.equal(pj.module, 'ParseErr');
+  assert.equal(pj.line, 2);
+  assert.ok(pj.col >= 1);
+
+  fs.writeFileSync(path.join(dir, 'Dup.tla'), '---- MODULE Dup ----\nVARIABLE x\nInit == x = 0\nNext == x\' = x\nNext == TRUE\n====\n');
+  fs.writeFileSync(path.join(dir, 'Dup.cfg'), 'INIT Init\nNEXT Next\n');
+  const s = spawnSync(bin, ['-json', 'Dup.tla'], { cwd: dir, encoding: 'utf8' });
+  assert.equal(s.status, 150);
+  const sj = JSON.parse(s.stdout);
+  assert.equal(sj.status, 'setup-error');
+  assert.equal(sj.kind, 'semantic');
+  assert.equal(sj.module, 'Dup');
+  assert.equal(sj.line, 5);
+  assert.ok(sj.col >= 1);
+  fs.rmSync(dir, { recursive: true, force: true });
+});

@@ -239,7 +239,23 @@ pub fn result_json_with(model: &Model, res: &CheckResult, extended: bool, counts
             }
             o.push_str("{\"action\":");
             match t.action {
-                Some(a) => json_str(&model.actions[a].name, &mut o),
+                Some(a) => {
+                    let act = &model.actions[a];
+                    json_str(&act.name, &mut o);
+                    if !act.param_vals.is_empty() {
+                        o.push_str(",\"params\":{");
+                        for (j, (k, v)) in act.param_vals.iter().enumerate() {
+                            if j > 0 {
+                                o.push(',');
+                            }
+                            json_str(k, &mut o);
+                            o.push(':');
+                            let s = if matches!(v, crate::value::Value::Undef) { "?".to_string() } else { fmt(v) };
+                            json_str(&s, &mut o);
+                        }
+                        o.push('}');
+                    }
+                }
                 None => o.push_str("null"),
             }
             o.push_str(",\"state\":{");
@@ -260,15 +276,24 @@ pub fn result_json_with(model: &Model, res: &CheckResult, extended: bool, counts
 }
 
 pub fn setup_error_json(e: &Fail) -> (String, i32) {
-    let (kind, msg) = match e {
-        Fail::Tla(t) => (t.kind, t.msg.clone()),
-        Fail::Check { message, .. } => ("error", message.clone()),
-        Fail::Found => ("error", "internal error".to_string()),
+    let (kind, msg, module, loc) = match e {
+        Fail::Tla(t) => (t.kind, t.msg.clone(), t.module.as_deref(), t.loc),
+        Fail::Check { message, .. } => ("error", message.clone(), None, None),
+        Fail::Found => ("error", "internal error".to_string(), None, None),
     };
     let mut o = String::from("{\"status\":\"setup-error\",\"kind\":");
     json_str(kind, &mut o);
     o.push_str(",\"message\":");
     json_str(&msg, &mut o);
+    if let Some(m) = module {
+        o.push_str(",\"module\":");
+        json_str(m, &mut o);
+    }
+    if let Some(l) = loc {
+        if l[0] > 0 {
+            o.push_str(&format!(",\"line\":{},\"col\":{}", l[0], l[1]));
+        }
+    }
     o.push('}');
     (o, if kind == "config" { 151 } else { 150 })
 }
