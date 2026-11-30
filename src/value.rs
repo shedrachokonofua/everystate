@@ -372,6 +372,183 @@ impl SetV {
         Ok(self.cache.get().unwrap())
     }
 
+    /// Stream elements in normalized order without materializing large symbolic sets (`SUBSET`,
+    /// `kSubset`, intervals, record sets, Cartesian products, function sets). `f` returns `true`
+    /// to stop early; returns `true` iff stopped early.
+    pub fn for_each_elem(&self, f: &mut dyn FnMut(Value) -> R<bool>) -> R<bool> {
+        if let Some(c) = self.cache.get() {
+            for x in c {
+                if f(x.clone())? {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        fn stream_combos(b: &[Value], start: usize, k: usize, idx: &mut Vec<usize>, f: &mut dyn FnMut(Value) -> R<bool>) -> R<bool> {
+            if k == 0 {
+                return f(SetV::of(idx.iter().map(|&i| b[i].clone()).collect()));
+            }
+            let n = b.len();
+            let mut i = start;
+            while i + k <= n {
+                idx.push(i);
+                let stop = stream_combos(b, i + 1, k - 1, idx, f)?;
+                idx.pop();
+                if stop {
+                    return Ok(true);
+                }
+                i += 1;
+            }
+            Ok(false)
+        }
+        match &self.k {
+            SetK::Enum(e) => {
+                for x in e {
+                    if f(x.clone())? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            SetK::Interval(lo, hi) => {
+                for i in *lo..=*hi {
+                    if f(Value::Int(i))? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            SetK::Subset(base) => {
+                let b = base.elems()?;
+                let mut idx = Vec::with_capacity(b.len());
+                for k in 0..=b.len() {
+                    if stream_combos(b, 0, k, &mut idx, f)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            SetK::KSubset(k, base) => {
+                if *k < 0 {
+                    return Ok(false);
+                }
+                if *k == 0 {
+                    return f(Value::Set(empty_set()));
+                }
+                if !base.enumerable() {
+                    return eval_err(format!("Attempted to enumerate a non-enumerable set ({}).", fmt_set(self)));
+                }
+                let b = base.elems()?;
+                let k = *k as usize;
+                if k > b.len() {
+                    return Ok(false);
+                }
+                let mut idx = Vec::with_capacity(k);
+                stream_combos(b, 0, k, &mut idx, f)
+            }
+            SetK::RecSet(names, sets) => {
+                let mut es = Vec::with_capacity(sets.len());
+                for s in sets {
+                    es.push(s.elems()?);
+                }
+                if es.iter().any(|e| e.is_empty()) {
+                    return Ok(false);
+                }
+                let n = es.len();
+                let mut idx = vec![0usize; n];
+                loop {
+                    let rec = Value::Record(Rc::new(RecordV::new(names.clone(), idx.iter().enumerate().map(|(k, &i)| es[k][i].clone()).collect())));
+                    if f(rec)? {
+                        return Ok(true);
+                    }
+                    let mut k = n as isize - 1;
+                    while k >= 0 {
+                        idx[k as usize] += 1;
+                        if idx[k as usize] == es[k as usize].len() {
+                            idx[k as usize] = 0;
+                            k -= 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if k < 0 {
+                        break;
+                    }
+                }
+                Ok(false)
+            }
+            SetK::Cross(sets) => {
+                let mut es = Vec::with_capacity(sets.len());
+                for s in sets {
+                    es.push(s.elems()?);
+                }
+                if es.iter().any(|e| e.is_empty()) {
+                    return Ok(false);
+                }
+                let n = es.len();
+                let mut idx = vec![0usize; n];
+                loop {
+                    let tup = Value::Tuple(TupleV::rc(idx.iter().enumerate().map(|(k, &i)| es[k][i].clone()).collect()));
+                    if f(tup)? {
+                        return Ok(true);
+                    }
+                    let mut k = n as isize - 1;
+                    while k >= 0 {
+                        idx[k as usize] += 1;
+                        if idx[k as usize] == es[k as usize].len() {
+                            idx[k as usize] = 0;
+                            k -= 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if k < 0 {
+                        break;
+                    }
+                }
+                Ok(false)
+            }
+            SetK::FcnSet(dom, rng) => {
+                let d = dom.elems()?;
+                let r = rng.elems()?;
+                let n = d.len();
+                if r.is_empty() {
+                    return if n == 0 { f(empty_tuple()) } else { Ok(false) };
+                }
+                let shape = dom.fcn_shape()?;
+                let mut idx = vec![0usize; n];
+                loop {
+                    let fcn = shape.make(idx.iter().map(|&i| r[i].clone()).collect());
+                    if f(fcn)? {
+                        return Ok(true);
+                    }
+                    let mut k = n as isize - 1;
+                    while k >= 0 {
+                        idx[k as usize] += 1;
+                        if idx[k as usize] == r.len() {
+                            idx[k as usize] = 0;
+                            k -= 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if k < 0 {
+                        break;
+                    }
+                }
+                Ok(false)
+            }
+            _ => {
+                for x in self.elems()? {
+                    if f(x.clone())? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+        }
+    }
+
     fn compute(&self) -> R<Vec<Value>> {
         match &self.k {
             SetK::Enum(_) => unreachable!(),
