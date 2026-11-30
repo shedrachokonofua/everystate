@@ -754,7 +754,33 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
         Ok(Value::Tuple(TupleV::rc(s)))
     });
     m.op("RandomElement", 1, |ev, a| {
-        let s = set(&a[0], "RandomElement", 0)?.elems()?;
+        let sv = set(&a[0], "RandomElement", 0)?;
+        match &sv.k {
+            SetK::KSubset(k, base) if *k > 0 && base.enumerable() => {
+                let b = base.elems()?;
+                let k = *k as usize;
+                if k > b.len() {
+                    return fail("Attempted to apply RandomElement to the empty set.".into());
+                }
+                let mut pool: Vec<usize> = (0..b.len()).collect();
+                for i in 0..k {
+                    let j = i + ((ev.random() * (b.len() - i) as f64) as usize).min(b.len() - i - 1);
+                    pool.swap(i, j);
+                }
+                pool.truncate(k);
+                pool.sort_unstable();
+                return Ok(SetV::of(pool.into_iter().map(|i| b[i].clone()).collect()));
+            }
+            SetK::Subset(base) if base.enumerable() => {
+                let b = base.elems()?;
+                if b.len() > 26 {
+                    let out: Vec<Value> = b.iter().filter(|_| ev.random() < 0.5).cloned().collect();
+                    return Ok(SetV::of(out));
+                }
+            }
+            _ => {}
+        }
+        let s = sv.elems()?;
         if s.is_empty() {
             return fail("Attempted to apply RandomElement to the empty set.".into());
         }

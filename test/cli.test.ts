@@ -131,3 +131,26 @@ test('materializing oversized RecSet or Cross fails with an error instead of han
   }
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+test('lazy enumeration handles large SUBSET (|S| > 26), kSubset, and RecSet without full materialization', async () => {
+  const fs = await import('node:fs'), os = await import('node:os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'everystate-lazy-set-'));
+  fs.writeFileSync(path.join(dir, 'LazySets.tla'), [
+    '---- MODULE LazySets ----',
+    'EXTENDS Naturals, FiniteSets, FiniteSetsExt, TLC',
+    'Nodes == 1..6',
+    'Edges == CHOOSE E \\in SUBSET (Nodes \\X Nodes) : Cardinality(E) = 2 /\\ \\A e \\in E : e[1] # e[2]',
+    'ASSUME Cardinality(Edges) = 2',
+    'ASSUME \\E s \\in SUBSET (1..30) : Cardinality(s) = 2',
+    'ASSUME ~(\\A s \\in SUBSET (1..30) : Cardinality(s) > 0)',
+    'ASSUME Cardinality(CHOOSE s \\in kSubset(10, 1..30) : 1 \\in s) = 10',
+    'ASSUME \\E s \\in kSubset(10, 1..30) : 1 \\in s',
+    'ASSUME Cardinality(RandomElement(kSubset(10, 1..30))) = 10',
+    'ASSUME (CHOOSE r \\in [a: 1..1000, b: 1..1000, c: 1..1000] : r.a = 1).a = 1',
+    '====',
+  ].join('\n') + '\n');
+  fs.writeFileSync(path.join(dir, 'LazySets.cfg'), '');
+  const r = spawnSync(bin, ['LazySets.tla'], { cwd: dir, encoding: 'utf8', timeout: 5000 });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
